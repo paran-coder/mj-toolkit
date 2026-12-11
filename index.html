@@ -141,6 +141,10 @@ body{
 .sg-tab-btn{flex:1;border:none;background:transparent;color:var(--text-2);font-family:inherit;font-size:13px;font-weight:700;padding:9px;border-radius:8px;cursor:pointer;transition:.15s}
 .sg-tab-btn:hover{color:var(--text)}
 .sg-tab-btn.active{background:var(--accent);color:#fff}
+.sg-style-toggle{display:flex;gap:2px;background:var(--card-bg);border:1px solid var(--border);border-radius:var(--radius-md);padding:3px;flex-shrink:0}
+.sg-style-btn{border:none;background:transparent;color:var(--text-2);font-family:inherit;font-size:12.5px;font-weight:700;padding:0 14px;border-radius:8px;cursor:pointer;transition:.15s}
+.sg-style-btn:hover{color:var(--text)}
+.sg-style-btn.active{background:var(--accent);color:#fff}
 .sg-manual-hint{font-size:12.5px;color:var(--text-3);font-weight:500;line-height:1.5}
 .sg-cell.drag{outline:2px dashed var(--accent);outline-offset:-2px;background:var(--accent-soft)}
 .manual-drop{display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--text-3);padding:10px;text-align:center;pointer-events:none}
@@ -773,6 +777,11 @@ canvas{display:none}
         </div>
         <div class="input-row" id="sgInputRow">
           <input type="text" id="srefInput" placeholder="sRef Code (예: 1081223460)">
+          <div class="sg-style-toggle" id="sgStyleToggle">
+            <button class="sg-style-btn" data-sgstyle="mj">V7</button>
+            <button class="sg-style-btn active" data-sgstyle="v8">V8</button>
+            <button class="sg-style-btn" data-sgstyle="niji">NJ</button>
+          </div>
           <button class="btn-import" id="srefLookupBtn">조회</button>
         </div>
         <p class="sg-manual-hint" id="sgManualHint" style="display:none">sRef 코드는 입력하지 않아도 되지만, 입력하면 다운로드 파일명에 반영돼요. 각 칸을 클릭하거나 드래그해서 이미지를 올리면 640×960으로 자동 리사이즈됩니다.</p>
@@ -1750,11 +1759,23 @@ document.addEventListener('drop',e=>{
 
 /* ============ 스타일 그리드 ============ */
 const SUBJECTS=['portrait','landscape','still_life','hot_cup_of_coffee','tree','house','animal','street_scene','sailboat'];
+const SUBJECTS_NIJI=SUBJECTS.slice(0,8).concat('black_cat');
+function subjectsFor(style){ return style==='niji'?SUBJECTS_NIJI:SUBJECTS; }
+function currentSubjectsForGrid(){ return sgCurrentTab==='auto'?subjectsFor(currentStyle):SUBJECTS; }
+function parseSref(v){
+  const s=v||'';
+  const m=s.match(/--sref\s+(\d+)/i);
+  if(m)return m[1];
+  const all=s.match(/\d+/g);
+  return all?all[all.length-1]:'';
+}
 const MANUAL_W=640, MANUAL_H=960;
 let loadedImages=new Array(9).fill(null);
 let currentSref='';
 let loadCount=0;
 let sgCurrentTab='auto';
+let currentStyle='v8'; // 'mj'(V7) | 'v8' | 'niji'
+const styleCache={mj:null,v8:null,niji:null};
 
 /* ── sgBlkOverlay ── */
 function hideSgBlkOverlay(){ $('#sgBlkOverlay').classList.remove('show'); }
@@ -1768,11 +1789,16 @@ function showCountError(n){
   $('#sgBlkOverlay').classList.add('show');
 }
 
-function showAutoFailModal(sref){
+function showAutoFailModal(sref,style){
   const label=sref||'(입력값 없음)';
-  const promptText=`{portrait,landscape,still life,hot cup of coffee,tree,house,animal,street scene, sailboat} --ar 2:3  --sref ${sref}`;
+  const nijiSuffix=style==='niji'?' --niji 7':style==='v8'?' --v 8.2':' --v 7';
+  const subjects=style==='niji'
+    ?'{portrait,landscape,still life,hot cup of coffee,tree,house,animal,street scene,black cat}'
+    :'{portrait,landscape,still life,hot cup of coffee,tree,house,animal,street scene,sailboat}';
+  const promptText=`${subjects} --ar 2:3  --sref ${sref}${nijiSuffix}`;
   $('#sgBlkTitle').textContent='자동 수집 대상이 아니에요';
-  $('#sgBlkMsg').innerHTML=`<b>${esc(label)}</b> Sref Code는 자동 수집 대상이 아닙니다.<br>아래 프롬프트를 실행하고 수동 모드에 업로드하면 그리드를 만들 수 있어요.`;
+  const extraMsg=style==='niji'?' (Niji 모드)':'';
+  $('#sgBlkMsg').innerHTML=`<b>${esc(label)}</b> Sref Code${extraMsg}는 자동 수집 대상이 아닙니다.<br>아래 프롬프트를 실행하고 수동 모드에 업로드하면 그리드를 만들 수 있어요.`;
   const body=$('#sgBlkBody');
   body.style.display='flex';
   body.innerHTML=`
@@ -1789,6 +1815,55 @@ function showAutoFailModal(sref){
     }catch(e){ console.warn(e); }
   };
 }
+
+/* ── V7/V8/NJ 스타일 토글 ── */
+function setStyle(style){
+  if(style===currentStyle)return;
+  currentStyle=style;
+  document.querySelectorAll('.sg-style-btn').forEach(b=>b.classList.toggle('active',b.dataset.sgstyle===style));
+  if(!currentSref)return;
+  const cached=styleCache[style];
+  if(cached&&cached.sref===currentSref){
+    renderFromCache(cached.images,style);
+  }else{
+    ['dlAll','dl13','dl46','dl79'].forEach(id=>$('#'+id).disabled=true);
+    const s=$('#sgStatus'); s.textContent='로딩 중… 0/9'; s.className='sg-status loading';
+    buildGrid(currentSref,style);
+  }
+}
+
+function renderFromCache(images,style){
+  loadedImages=images.slice(); loadCount=9;
+  const grid=$('#sgGrid'); grid.innerHTML='';
+  subjectsFor(style).forEach((subj,i)=>{
+    const cell=document.createElement('div'); cell.className='sg-cell';
+    const label=document.createElement('div'); label.className='sg-cell-label'; label.textContent=subj.replace(/_/g,' ');
+    cell.appendChild(label);
+    const img=loadedImages[i];
+    if(img){
+      img.classList.add('loaded'); cell.insertBefore(img,label);
+      const ov=document.createElement('div'); ov.className='sg-cell-ov';
+      ov.innerHTML='<span class="sg-dl-badge">⬇ 다운로드</span>'; cell.appendChild(ov);
+      cell.onclick=()=>downloadSingle(i);
+    }else{
+      const err=document.createElement('div'); err.className='sg-cell-error';
+      err.textContent=(style==='niji'&&i===8)?'[준비중]':'로드 실패'; cell.appendChild(err);
+    }
+    grid.appendChild(cell);
+  });
+  const loaded=loadedImages.filter(Boolean).length;
+  const s=$('#sgStatus'); s.textContent=`✅ ${loaded}장 로드 완료! (캐시에서 즉시 전환)`; s.className='sg-status done';
+  ['dlAll','dl13','dl46','dl79'].forEach(id=>$('#'+id).disabled=loaded===0);
+}
+
+function styleFileTag(){
+  if(sgCurrentTab!=='auto')return'';
+  if(currentStyle==='niji')return'_niji';
+  if(currentStyle==='v8')return'_v8';
+  return'';
+}
+
+document.querySelectorAll('.sg-style-btn').forEach(b=>b.onclick=()=>setStyle(b.dataset.sgstyle));
 
 /* ── 탭 전환 ── */
 function sgSwitchTab(tab){
@@ -1810,11 +1885,19 @@ function sgSwitchTab(tab){
 function sanitizeSgLabel(v){ return (v||'').trim().replace(/[^\w-]/g,''); }
 document.querySelectorAll('.sg-tab-btn').forEach(b=>b.onclick=()=>sgSwitchTab(b.dataset.sgtab));
 
+/* ── 스타일 베이스 URL ── */
+function styleBaseUrl(style){
+  if(style==='niji')return'https://cdn.midjourney.com/styles_niji/0_';
+  if(style==='v8')return'https://cdn.midjourney.com/styles_v8/0_';
+  return'https://cdn.midjourney.com/styles/0_'; // V7
+}
+
 /* ── 자동 그리드 빌드 ── */
-function buildGrid(sref){
+function buildGrid(sref,style){
   const grid=$('#sgGrid');
   grid.innerHTML=''; loadedImages=new Array(9).fill(null); loadCount=0;
-  SUBJECTS.forEach((subj,i)=>{
+  const subjects=subjectsFor(style);
+  subjects.forEach((subj,i)=>{
     const cell=document.createElement('div'); cell.className='sg-cell';
     const spinner=document.createElement('div'); spinner.className='sg-spinner'; spinner.id=`sgSpin${i}`;
     cell.appendChild(spinner);
@@ -1826,40 +1909,43 @@ function buildGrid(sref){
       $(`#sgSpin${i}`)?.remove(); img.classList.add('loaded'); cell.insertBefore(img,label);
       const ov=document.createElement('div'); ov.className='sg-cell-ov';
       ov.innerHTML='<span class="sg-dl-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>다운로드</span>';
-      cell.appendChild(ov); cell.onclick=()=>downloadSingle(i); loadedImages[i]=img; onResult();
+      cell.appendChild(ov); cell.onclick=()=>downloadSingle(i); loadedImages[i]=img; onResult(sref,style);
     };
     img.onerror=()=>{
       $(`#sgSpin${i}`)?.remove();
-      const err=document.createElement('div'); err.className='sg-cell-error'; err.textContent='로드 실패';
-      cell.appendChild(err); onResult();
+      const err=document.createElement('div'); err.className='sg-cell-error';
+      err.textContent=(style==='niji'&&i===8)?'[준비중]':'로드 실패';
+      cell.appendChild(err); onResult(sref,style);
     };
-    img.src=`https://cdn.midjourney.com/styles/0_${sref}/${subj}_640_N.webp`;
+    img.src=`${styleBaseUrl(style)}${sref}/${subj}_640_N.webp`;
   });
 }
 
-function onResult(){
+function onResult(sref,style){
   loadCount++;
   const loaded=loadedImages.filter(Boolean).length;
   const s=$('#sgStatus'); s.textContent=`로딩 중… ${loadCount}/9`; s.className='sg-status loading';
   if(loadCount===9){
     if(loaded===0){
       s.textContent='❌ 자동 수집 대상이 아니에요'; s.className='sg-status error';
-      showAutoFailModal(currentSref);
+      showAutoFailModal(sref,style);
     }else{
       s.textContent=`✅ ${loaded}장 로드 완료`; s.className='sg-status done';
       ['dlAll','dl13','dl46','dl79'].forEach(id=>$('#'+id).disabled=false);
+      styleCache[style]={sref,images:loadedImages.slice()};
     }
-    saveSrefHistory(currentSref,loaded);
+    saveSrefHistory(sref,loaded);
   }
 }
 
 function loadGrid(){
-  const sref=$('#srefInput').value.trim().replace(/\D/g,'');
+  const sref=parseSref($('#srefInput').value);
   if(!sref){ const s=$('#sgStatus'); s.textContent='sRef 코드를 입력해주세요'; s.className='sg-status error'; return; }
   currentSref=sref;
+  styleCache.mj=null; styleCache.v8=null; styleCache.niji=null;
   ['dlAll','dl13','dl46','dl79'].forEach(id=>$('#'+id).disabled=true);
   const s=$('#sgStatus'); s.textContent='로딩 중… 0/9'; s.className='sg-status loading';
-  buildGrid(sref);
+  buildGrid(sref,currentStyle);
 }
 
 /* ── 수동 모드 ── */
@@ -1979,31 +2065,82 @@ function downloadSingle(idx){
   const img=loadedImages[idx]; if(!img)return;
   const canvas=$('#canvas'); canvas.width=img.naturalWidth; canvas.height=img.naturalHeight;
   canvas.getContext('2d').drawImage(img,0,0);
-  canvas.toBlob(blob=>triggerDL(blob,`sref_${currentSref}_${SUBJECTS[idx].replace(/_/g,'-')}.png`),'image/png');
+  const subj=currentSubjectsForGrid()[idx];
+  canvas.toBlob(blob=>triggerDL(blob,`sref_${currentSref}${styleFileTag()}_${subj.replace(/_/g,'-')}.png`,gridMeta([subj])),'image/png');
 }
 
 function downloadGroup(start,end){
   const slots=loadedImages.slice(start,end); const imgs=slots.filter(Boolean);
   if(!imgs.length){ toast('다운로드할 이미지가 없어요'); return; }
   const ref=imgs[0]; const CW=ref.naturalWidth, CH=ref.naturalHeight;
-  const canvas=$('#canvas'); canvas.width=3*CW; canvas.height=Math.ceil((end-start)/3)*CH;
-  const ctx=canvas.getContext('2d');
-  ctx.fillStyle=getComputedStyle(root).getPropertyValue('--card-bg').trim()||'#1a1a1d';
-  ctx.fillRect(0,0,canvas.width,canvas.height);
+  const canvas=$('#canvas'); const ctx=canvas.getContext('2d');
+  const isNijiAll8=(start===0&&end===9&&currentStyle==='niji'&&imgs.length===8&&!slots[8]);
+  if(isNijiAll8){
+    const COLS=4,ROWS=2; canvas.width=COLS*CW; canvas.height=ROWS*CH;
+    ctx.fillStyle='#1C1E24'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    imgs.forEach((img,i)=>{ ctx.drawImage(img,0,0,img.naturalWidth,img.naturalHeight,(i%COLS)*CW,Math.floor(i/COLS)*CH,CW,CH); });
+    canvas.toBlob(blob=>triggerDL(blob,`sref_${currentSref}${styleFileTag()}_all.png`,gridMeta(currentSubjectsForGrid().slice(0,8))),'image/png');
+    return;
+  }
+  canvas.width=3*CW; canvas.height=Math.ceil((end-start)/3)*CH;
+  ctx.fillStyle='#1C1E24'; ctx.fillRect(0,0,canvas.width,canvas.height);
   slots.forEach((img,i)=>{ if(!img)return; ctx.drawImage(img,0,0,img.naturalWidth,img.naturalHeight,(i%3)*CW,Math.floor(i/3)*CH,CW,CH); });
   const suffix=end-start===9?'all':`${start+1}-${end}`;
-  canvas.toBlob(blob=>triggerDL(blob,`sref_${currentSref}_${suffix}.png`),'image/png');
+  const subjInFile=currentSubjectsForGrid().slice(start,end).filter((_,i)=>slots[i]);
+  canvas.toBlob(blob=>triggerDL(blob,`sref_${currentSref}${styleFileTag()}_${suffix}.png`,gridMeta(subjInFile)),'image/png');
 }
 
-function triggerDL(blob,name){
-  const url=URL.createObjectURL(blob);
+function crc32(buf){
+  let c=0xFFFFFFFF;
+  const t=new Uint32Array(256);
+  for(let i=0;i<256;i++){let v=i;for(let j=0;j<8;j++)v=v&1?(0xEDB88320^(v>>>1)):v>>>1;t[i]=v;}
+  for(let i=0;i<buf.length;i++)c=t[(c^buf[i])&0xFF]^(c>>>8);
+  return(c^0xFFFFFFFF)>>>0;
+}
+function pngTextChunk(key,val){
+  const enc=new TextEncoder();
+  const data=new Uint8Array([...enc.encode(key),0,...enc.encode(val)]);
+  const len=new DataView(new ArrayBuffer(4)); len.setUint32(0,data.length);
+  const type=new Uint8Array([116,69,88,116]); // tEXt
+  const combined=new Uint8Array(type.length+data.length);
+  combined.set(type); combined.set(data,type.length);
+  const crc=new DataView(new ArrayBuffer(4)); crc.setUint32(0,crc32(combined));
+  return new Uint8Array([...new Uint8Array(len.buffer),...type,...data,...new Uint8Array(crc.buffer)]);
+}
+function addPngMeta(blob,meta){
+  return new Promise(res=>{
+    if(!meta||!Object.keys(meta).length){res(blob);return;}
+    const reader=new FileReader();
+    reader.onload=e=>{
+      const orig=new Uint8Array(e.target.result);
+      const iend=orig.length-12;
+      const chunks=[];
+      for(const[k,v] of Object.entries(meta)) chunks.push(pngTextChunk(k,String(v)));
+      const extra=chunks.reduce((a,c)=>a+c.length,0);
+      const out=new Uint8Array(iend+extra+12);
+      out.set(orig.slice(0,iend));
+      let p=iend;
+      for(const c of chunks){out.set(c,p);p+=c.length;}
+      out.set(orig.slice(iend),p);
+      res(new Blob([out],{type:'image/png'}));
+    };
+    reader.readAsArrayBuffer(blob);
+  });
+}
+function gridMeta(subjects){
+  const style=currentStyle==='niji'?'niji':currentStyle==='mj'?'v7':'v8';
+  return{sref:currentSref,style,subjects:subjects.join(','),tool:'mj-toolkit'};
+}
+async function triggerDL(blob,name,meta){
+  const finalBlob=meta?await addPngMeta(blob,meta):blob;
+  const url=URL.createObjectURL(finalBlob);
   Object.assign(document.createElement('a'),{href:url,download:name}).click();
   URL.revokeObjectURL(url);
 }
 
 $('#srefLookupBtn').onclick=loadGrid;
 $('#srefInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&sgCurrentTab==='auto') loadGrid(); });
-$('#srefInput').addEventListener('input',()=>{ if(sgCurrentTab==='manual') currentSref=sanitizeSgLabel($('#srefInput').value)||'manual'; });
+$('#srefInput').addEventListener('input',()=>{ if(sgCurrentTab==='manual') currentSref=sanitizeSgLabel(parseSref($('#srefInput').value)||$('#srefInput').value)||'manual'; });
 $('#dlAll').onclick=()=>downloadGroup(0,9);
 $('#dl13').onclick=()=>downloadGroup(0,3);
 $('#dl46').onclick=()=>downloadGroup(3,6);
